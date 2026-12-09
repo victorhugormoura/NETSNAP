@@ -64,7 +64,7 @@ class ConexaoFalsa:
 class TesteRegistroChave(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        alvo = sys.argv[1] if len(sys.argv) > 1 else os.path.join(AQUI, "..", "netsnap.py")
+        alvo = sys.argv[1] if __name__ == "__main__" and len(sys.argv) > 1 else os.path.join(AQUI, "..", "netsnap.py")
         cls.ns = carregar(alvo, "ns_chave_append")
 
     def setUp(self):
