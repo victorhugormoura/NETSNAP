@@ -41,6 +41,8 @@ jobs:
           python -I testes/test_sanitizar.py
           python -I testes/test_topologia.py
           python -I testes/test_coleta_linux.py
+      - name: Chave SSH do servidor e recusa de login no Telnet
+        run: python -I testes/test_chave_ssh.py
       - name: netcve e análise por IA (APIs simuladas)
         run: |
           python -I testes/test_netcve.py
