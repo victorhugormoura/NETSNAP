@@ -1191,6 +1191,10 @@ DEF_Q_WANGUARD = (
     'return;; "("*) printf "%s\\n" "$D"; return;; esac; '
     r'C=$(printf "%s\n" "$D" | tail -n +2 | '
     'awk -v F="${3:-}" \'{ n=tolower($1); t=tolower($2) } '
+    # Nome de coluna fora de [A-Za-z0-9_] fica de fora: o identificador entra
+    # entre crases na consulta, e o MySQL não tem o modo somente leitura do
+    # SQLite. Um esquema hostil (ou um DESCRIBE forjado) não injeta SQL.
+    r"$1 !~ /^[A-Za-z0-9_]+$/ { next } "
     r"n ~ /pass|secret|_key$|^key$|authkey|privkey|apikey|md5|psk|_pw$|^pw$|token|community|credential|hash|salt|^license$|^prev_license$/ { next } "
     r'F != "" && n !~ F { next } '
     r't ~ /binary|blob/ { printf "INET6_NTOA(`%s`) AS `%s`,", $1, $1; next } '
@@ -4079,6 +4083,11 @@ PADRAO_HOSTNAME = re.compile(
 
 # Maior bloco aceito numa única entrada (um /16 IPv4).
 LIMITE_EXPANSAO = 65536
+# Teto do somatório de todas as entradas, aplicado durante a montagem: antes
+# de perguntar "continuar?", cada /16 já virava 65 534 strings, e um arquivo
+# com vários /16 esgotava a memória antes da confirmação. A variável de
+# ambiente permite elevar o teto sem editar o código.
+LIMITE_ALVOS = 4096
 
 
 def expandir_entrada(entrada: str, porta_padrao: int):
@@ -4154,15 +4163,31 @@ def expandir_entrada(entrada: str, porta_padrao: int):
     return [(ip, porta) for ip in alvos]
 
 
+def _limite_alvos():
+    """Teto global da execução (NETSNAP_MAX_ALVOS eleva sem editar o código)."""
+    try:
+        n = int(os.environ.get("NETSNAP_MAX_ALVOS", ""))
+    except (TypeError, ValueError):
+        n = 0
+    return n if n > 0 else LIMITE_ALVOS
+
+
 def montar_alvos(entradas, porta_padrao):
     alvos = []
-    for e in entradas:
-        alvos.extend(expandir_entrada(e, porta_padrao))
     vistos, unicos = set(), []
-    for a in alvos:
-        if a not in vistos:
-            vistos.add(a)
-            unicos.append(a)
+    limite = _limite_alvos()
+    for e in entradas:
+        for alvo in expandir_entrada(e, porta_padrao):
+            if alvo in vistos:
+                continue
+            vistos.add(alvo)
+            unicos.append(alvo)
+            # O corte acontece enquanto expande: a lista nunca cresce além do
+            # teto, então um arquivo com dezenas de /16 não consome memória.
+            if len(unicos) > limite:
+                print(f"[!] As entradas somam mais de {limite} alvos; nada foi "
+                      "iniciado. Reduza o escopo ou aumente NETSNAP_MAX_ALVOS.")
+                return []
     if len(unicos) > 256:
         resp = input(
             f"[!] Expansão resultou em {len(unicos)} alvos. Continuar? [s/N]: "

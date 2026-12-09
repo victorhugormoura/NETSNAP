@@ -43,6 +43,9 @@ jobs:
           python -I testes/test_coleta_linux.py
           python -I testes/test_indice.py
           python -I testes/test_chave_append.py
+          python -I testes/test_sanitizar_pentest.py --n=40
+          python -I testes/test_wan_guard_awk.py
+          python -I testes/test_endurecimento.py
       - name: netcve e análise por IA (APIs simuladas)
         run: |
           python -I testes/test_netcve.py
