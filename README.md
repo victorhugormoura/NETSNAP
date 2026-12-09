@@ -358,7 +358,7 @@ Requisitos: `sudo` para ler os arquivos de configuração, e o cliente correspon
 
 ## Avisos importantes
 
-- **Chave SSH dos equipamentos.** No primeiro acesso a chave do servidor SSH fica registrada em `~/.netsnap_known_hosts` (no Windows, `%USERPROFILE%\.netsnap_known_hosts`). Se ela mudar, a coleta daquele equipamento é recusada antes de enviar a senha — pode ser interceptação. Se o equipamento foi trocado ou teve a chave refeita, apague a linha dele nesse arquivo.
+- **Chave SSH dos equipamentos.** No primeiro acesso a chave do servidor SSH fica registrada em `~/.netsnap_known_hosts` (no Windows, `%USERPROFILE%\.netsnap_known_hosts`). Se ela mudar, a coleta daquele equipamento é recusada antes de enviar a senha — pode ser interceptação. Se o equipamento foi trocado ou teve a chave refeita, apague a linha dele nesse arquivo. Se o arquivo existir mas não puder ser lido (permissão, formato), a coleta também é recusada antes da senha — nunca cai em "aceitar qualquer chave".
 - **O filtro de sensíveis é melhor esforço.** A remoção por regex cobre os padrões mais comuns (Junos `encrypted-password`, Huawei `irreversible-cipher`, communities SNMP, chaves e certificados), mas **revise o arquivo antes de compartilhar com terceiros ou enviar para serviços externos de IA**.
 - Em roteadores com muitas subinterfaces (ex.: BNG com PPPoE), comandos de interface completos podem gerar arquivos grandes e demorar alguns minutos.
 - Na OLT MA5800 a coleta básica fica no nível de placa/CPU/alarmes; sinal óptico por PON exige modo de configuração. Diferente da FiberHome, onde nenhum `show` funciona fora do `config`, aqui a coleta principal funciona sem ele, e por isso o perfil não o usa.

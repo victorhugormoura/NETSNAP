@@ -52,6 +52,9 @@ except ImportError:
 # falhas de conexão são reportadas pelo próprio netsnap de forma resumida.
 logging.getLogger("paramiko").setLevel(logging.CRITICAL)
 import paramiko  # noqa: E402  (dependência do Netmiko)
+# InvalidHostKey não herda de SSHException: sem importá-la, uma linha
+# malformada no arquivo de chaves derrubava a coleta com erro genérico.
+from paramiko.hostkeys import InvalidHostKey  # noqa: E402
 
 PASTA_SAIDA = "snapshots"
 PRINT_LOCK = threading.Lock()
@@ -860,6 +863,16 @@ PADRAO_LOGIN_RECUSADO = re.compile(
 PADRAO_FIM_PROMPT = re.compile(r"[#>$\]]\s*$")
 
 
+class RecusaLoginTelnet(NetmikoAuthenticationException):
+    """Recusa explícita do equipamento no Telnet (segundo pedido de
+    credencial ou mensagem de login inválido).
+
+    Diferente das demais falhas de autenticação do driver, esta não pode ser
+    tratada como "driver errado": insistir com outro perfil é outro login
+    completo e, numa OLT que bloqueia após três tentativas, uma única
+    execução travaria a conta."""
+
+
 class TelnetComLogin(TerminalServerTelnet):
     """Telnet genérico com autenticação.
 
@@ -892,11 +905,11 @@ class TelnetComLogin(TerminalServerTelnet):
 
             if (enviou_usuario or enviou_senha) and \
                     PADRAO_LOGIN_RECUSADO.search(trecho):
-                raise NetmikoAuthenticationException(
+                raise RecusaLoginTelnet(
                     f"login recusado: {self.host}")
             if PADRAO_PEDE_USUARIO.search(trecho):
                 if enviou_senha or enviou_usuario:
-                    raise NetmikoAuthenticationException(
+                    raise RecusaLoginTelnet(
                         f"credenciais recusadas: {self.host}")
                 self.write_channel(self.username + "\r")
                 enviou_usuario, janela = True, ""
@@ -904,7 +917,7 @@ class TelnetComLogin(TerminalServerTelnet):
                 continue
             if PADRAO_PEDE_SENHA.search(trecho):
                 if enviou_senha:
-                    raise NetmikoAuthenticationException(
+                    raise RecusaLoginTelnet(
                         f"credenciais recusadas: {self.host}")
                 self.write_channel(self.password + "\r")
                 enviou_senha, janela = True, ""
@@ -929,9 +942,13 @@ class TelnetComLogin(TerminalServerTelnet):
                 self.write_channel("\r")
                 cutucou = True
             time.sleep(0.3)
+        # A janela com o últimos bytes recebidos pode conter a senha ecoada
+        # pelo equipamento: vai só para o diagnóstico, não para a exceção (que
+        # aparece no log do console e no resumo de falhas).
+        depurar(self.host, "telnet login",
+                f"sem prompt em 45s: {' '.join(janela.split())[-80:]!r}")
         raise NetmikoTimeoutException(
-            f"pedido de login não reconhecido em {self.host}: "
-            f"{' '.join(janela.split())[-80:]!r}")
+            f"pedido de login não reconhecido em {self.host}")
 
     def session_preparation(self) -> None:
         try:
@@ -963,12 +980,20 @@ def _nome_chave(host, porta):
 
 
 def _chaves_conhecidas():
+    """Chaves registradas. O arquivo ausente é o primeiro acesso (TOFU); o
+    arquivo que existe e não pode ser lido aborta a conexão.
+
+    Antes, qualquer OSError devolvia um HostKeys() vazio e o host caía em
+    ssh_strict=False/AutoAddPolicy: com o arquivo sem permissão de leitura, a
+    próxima coleta aceitava qualquer chave de servidor e enviava a senha."""
     try:
-        if os.path.exists(ARQUIVO_CHAVES_SSH):
-            return paramiko.HostKeys(ARQUIVO_CHAVES_SSH)
-    except (OSError, paramiko.SSHException) as e:
+        return paramiko.HostKeys(ARQUIVO_CHAVES_SSH)
+    except FileNotFoundError:
+        return paramiko.HostKeys()
+    except (OSError, UnicodeDecodeError, InvalidHostKey,
+            paramiko.SSHException) as e:
         depurar("-", "chaves ssh", f"arquivo ilegível: {type(e).__name__}")
-    return paramiko.HostKeys()
+        raise ChaveSSHIlegivel(e) from e
 
 
 def opcoes_chave_ssh(host, porta):
@@ -988,7 +1013,14 @@ def registrar_chave_ssh(conn, host, porta):
         return
     nome = _nome_chave(host, porta)
     with _TRAVA_CHAVES:
-        if _chaves_conhecidas().lookup(nome):
+        try:
+            if _chaves_conhecidas().lookup(nome):
+                return
+        except ChaveSSHIlegivel as e:
+            # A conexão já foi autenticada; registrar é o passo seguinte. O
+            # arquivo ilegível não pode derrubar a coleta em curso, mas a
+            # próxima conexão para antes de enviar a senha.
+            depurar(host, "chave ssh", f"não registrada: {e}")
             return
         try:
             novo = not os.path.exists(ARQUIVO_CHAVES_SSH)
@@ -1001,7 +1033,11 @@ def registrar_chave_ssh(conn, host, porta):
             depurar(host, "chave ssh", f"não registrada: {e}")
 
 
-class ChaveSSHDivergente(Exception):
+class ChaveSSHRecusada(Exception):
+    """A chave do servidor não pôde ser conferida: a senha não é enviada."""
+
+
+class ChaveSSHDivergente(ChaveSSHRecusada):
     """Chave do servidor diferente da registrada: a senha não foi enviada."""
 
     def __init__(self, host):
@@ -1011,6 +1047,18 @@ class ChaveSSHDivergente(Exception):
             "enviada. Se o equipamento foi trocado ou teve a chave refeita, "
             f"apague a linha de {host} em {ARQUIVO_CHAVES_SSH} e colete de "
             "novo")
+
+
+class ChaveSSHIlegivel(ChaveSSHRecusada):
+    """O arquivo de chaves existe mas não pôde ser lido: falha fechada."""
+
+    def __init__(self, erro):
+        super().__init__(
+            f"o arquivo de chaves SSH ({ARQUIVO_CHAVES_SSH}) existe mas não "
+            f"pôde ser lido ({type(erro).__name__}: {erro}). Sem ele não é "
+            "possível conferir a chave do equipamento, e a senha não é "
+            "enviada. Corrija a permissão ou o formato do arquivo — ou "
+            "apague-o para voltar ao primeiro acesso (TOFU).")
 
 
 def _chave_divergente(e):
@@ -3038,8 +3086,14 @@ def confirmar_plataforma(ip, usuario, senha, porta, tipo,
                                    f"{'confirmado' if ok else 'nao confere'} "
                                    f"({resumir_saida(saida, 120)})")
         return ok
-    except ChaveSSHDivergente:
-        depurar(ip, "confirmacao", f"{tipo}: chave SSH diferente da registrada")
+    except ChaveSSHRecusada:
+        depurar(ip, "confirmacao", f"{tipo}: chave SSH não conferida")
+        raise
+    except RecusaLoginTelnet:
+        # Recusa explícita do equipamento: não é palpite errado de driver.
+        # Repetir com outro perfil seria outro login e poderia bloquear a
+        # conta (OLT bloqueia após poucas tentativas).
+        depurar(ip, "confirmacao", f"{tipo}: credenciais recusadas (telnet)")
         raise
     except NetmikoAuthenticationException as e:
         depurar(ip, "confirmacao", f"{tipo}: falhou ({type(e).__name__}: {e})")
@@ -3078,6 +3132,8 @@ def classificar_huawei(ip, usuario, senha, porta,
                             host=ip, username=usuario, password=senha,
                             port=porta, timeout=25, conn_timeout=12) as conn:
             versao = conn.send_command("display version", read_timeout=25)
+    except ChaveSSHRecusada:
+        raise
     except NetmikoAuthenticationException:
         raise
     except Exception as e:
@@ -3108,6 +3164,10 @@ def eh_linux(ip, usuario, senha, porta, protocolo="ssh") -> bool:
                             port=porta, timeout=20, conn_timeout=12) as conn:
             saida = conn.send_command("uname -s", read_timeout=15)
         return "Linux" in saida
+    except ChaveSSHRecusada:
+        raise
+    except RecusaLoginTelnet:
+        raise
     except NetmikoAuthenticationException:
         if protocolo == "ssh":
             raise
@@ -3240,8 +3300,8 @@ def detectar(ip, usuario, senha, porta, protocolo="ssh"):
         except NetmikoAuthenticationException:
             depurar(ip, "SSHDetect", "falha de autenticacao")
             raise
-        except ChaveSSHDivergente:
-            depurar(ip, "SSHDetect", "chave SSH diferente da registrada")
+        except ChaveSSHRecusada:
+            depurar(ip, "SSHDetect", "chave SSH não conferida")
             raise
         except Exception as e:
             ultimo_erro = e
