@@ -34,8 +34,11 @@ def comandos_linux():
 
 class TesteComandos(unittest.TestCase):
     def test_sintaxe_sh(self):
+        if sys.platform.startswith("win"):
+            self.skipTest("sintaxe de script Linux é conferida no CI Linux; o bash do Windows é outro ambiente")
         shells = [s for s in ("dash", "bash") if shutil.which(s)]
-        self.assertTrue(shells)
+        if not shells:
+            self.skipTest("dash e bash não estão no PATH (teste de sintaxe de script Linux)")
         for sudo in ("", "sudo -n "):
             for origem, cmd in comandos_linux():
                 texto = cmd.replace("{S}", sudo)

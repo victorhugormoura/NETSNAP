@@ -805,6 +805,67 @@ class SessaoSSHPty(_Sessao):
         # prompt exótico. descobrir_prompt() decide depois.
 
 
+def _preparar_askpass(pasta, senha):
+    """Escreve o askpass e o arquivo 0600 com a senha; devolve os três nomes.
+
+    A senha é entregue uma única vez. Com password e keyboard-interactive
+    habilitados, o ssh chama o askpass de novo para o segundo método, e
+    responder outra vez dobraria as tentativas falhas a cada senha errada.
+    Encerrar o askpass com erro não basta: o ssh envia então uma resposta
+    vazia, que também conta como tentativa. No segundo pedido o askpass marca
+    a recusa e espera; _confirmar_login vê a marca e encerra o ssh antes.
+
+    A senha não vai no ambiente do processo (legível em /proc/<pid>/environ
+    para todo processo do mesmo usuário) nem em argv: fica num arquivo 0600
+    que o askpass lê e apaga no mesmo instante."""
+    if WINDOWS:
+        # A senha não passa pelo interpretador do cmd: '%VAR%' sem aspas faria
+        # & | < > ^ da senha virarem sintaxe do shell. O próprio Python que
+        # executa o netsnap a imprime, em UTF-8 — sys.stdout num pipe usaria a
+        # página de código ANSI.
+        script = os.path.join(pasta, "ask.cmd")
+        conteudo = (
+            '@if exist "%~f0.usado" (type nul > "%~f0.recusada" & '
+            'ping -n 21 127.0.0.1 >nul & exit /b 1)\r\n'
+            '@type nul > "%~f0.usado"\r\n'
+            f'@"{sys.executable}" -c "import sys;'
+            "sys.stdout.buffer.write(open(sys.argv[1],'rb').read())"
+            '" "%~f0.pw"\r\n'
+            '@del "%~f0.pw"\r\n')
+        # O cmd lê o .cmd na página de código OEM: um caminho com acento
+        # (C:\\Users\\João) gravado em ANSI ficaria ilegível.
+        try:
+            dados = conteudo.encode("oem")
+        except (LookupError, UnicodeEncodeError):
+            dados = conteudo.encode("mbcs", "replace")
+        with open(script, "wb") as f:
+            f.write(dados)
+    else:
+        script = os.path.join(pasta, "ask.sh")
+        with open(script, "w") as f:
+            f.write("#!/bin/sh\n"
+                    "if [ -e \"$0.usado\" ]; then "
+                    ": > \"$0.recusada\"; sleep 20; exit 1; fi\n"
+                    ": > \"$0.usado\"\n"
+                    # cat em vez de printf "$(...)": a senha não passa por
+                    # argv nem por variável, só pelo cano.
+                    "cat \"$0.pw\"\n"
+                    "rm -f \"$0.pw\"\n")
+        os.chmod(script, 0o700)
+    segredo = script + ".pw"
+    fd = os.open(segredo, os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+                 | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        dados = senha.encode("utf-8")
+        while dados:
+            dados = dados[os.write(fd, dados):]
+    finally:
+        os.close(fd)
+    if os.name == "posix":
+        os.chmod(segredo, 0o600)
+    return script + ".recusada", segredo, script
+
+
 class SessaoSSHAskpass(_Sessao):
     sem_terminal = True
 
@@ -813,8 +874,10 @@ class SessaoSSHAskpass(_Sessao):
     Alternativa para Windows, onde não há o módulo pty. O OpenSSH executa o
     programa apontado por SSH_ASKPASS para obter a senha; com
     SSH_ASKPASS_REQUIRE=force (OpenSSH 8.4 ou superior) isso ocorre mesmo sem
-    terminal. A senha vai por variável de ambiente do processo auxiliar, não
-    pela linha de comando, e o arquivo temporário é removido em seguida."""
+    terminal. A senha vai num arquivo 0600 dentro da pasta privada da sessão,
+    lido pelo askpass e apagado logo depois: variável de ambiente ficava
+    legível em /proc/<pid>/environ para qualquer processo do mesmo usuário.
+    O arquivo temporário é removido no fim da sessão."""
 
     def __init__(self, host, usuario, senha, porta=22, timeout=30.0,
                  timeout_leitura=180.0):
@@ -833,6 +896,7 @@ class SessaoSSHAskpass(_Sessao):
         self._dir = tempfile.mkdtemp(prefix="netsnap_")
         self.proc = None
         self._recusa = None
+        self._segredo = None
         env = dict(os.environ)
         if senha:
             # A senha é entregue uma única vez. Com password e
@@ -842,39 +906,11 @@ class SessaoSSHAskpass(_Sessao):
             # erro não basta: o ssh envia então uma resposta vazia, que também
             # conta como tentativa. No segundo pedido o askpass marca a recusa
             # e espera; _confirmar_login vê a marca e encerra o ssh antes.
-            if WINDOWS:
-                # A senha não passa pelo interpretador do cmd: '%VAR%' sem
-                # aspas faria & | < > ^ da senha virarem sintaxe do shell. O
-                # próprio Python que executa o netsnap a imprime, em UTF-8 —
-                # sys.stdout num pipe usaria a página de código ANSI.
-                script = os.path.join(self._dir, "ask.cmd")
-                conteudo = (
-                    '@if exist "%~f0.usado" (type nul > "%~f0.recusada" & '
-                    'ping -n 21 127.0.0.1 >nul & exit /b 1)\r\n'
-                    '@type nul > "%~f0.usado"\r\n'
-                    f'@"{sys.executable}" -c "import os,sys;'
-                    "sys.stdout.buffer.write(os.environ['NETSNAP_PW']"
-                    '.encode(\'utf-8\'))"\r\n')
-                # O cmd lê o .cmd na página de código OEM: um caminho com
-                # acento (C:\\Users\\João) gravado em ANSI ficaria ilegível.
-                try:
-                    dados = conteudo.encode("oem")
-                except (LookupError, UnicodeEncodeError):
-                    dados = conteudo.encode("mbcs", "replace")
-                with open(script, "wb") as f:
-                    f.write(dados)
-            else:
-                script = os.path.join(self._dir, "ask.sh")
-                with open(script, "w") as f:
-                    f.write("#!/bin/sh\n"
-                            "if [ -e \"$0.usado\" ]; then "
-                            ": > \"$0.recusada\"; sleep 20; exit 1; fi\n"
-                            ": > \"$0.usado\"\n"
-                            "printf '%s' \"$NETSNAP_PW\"\n")
-                os.chmod(script, 0o700)
-            self._recusa = script + ".recusada"
-            env.update(NETSNAP_PW=senha, SSH_ASKPASS=script,
-                       SSH_ASKPASS_REQUIRE="force", DISPLAY=env.get("DISPLAY", ":0"))
+            # O script do askpass e o arquivo 0600 com a senha ficam em
+            # _preparar_askpass, para poderem ser testados sem abrir sessão.
+            self._recusa, self._segredo, script = _preparar_askpass(self._dir, senha)
+            env.update(SSH_ASKPASS=script, SSH_ASKPASS_REQUIRE="force",
+                       DISPLAY=env.get("DISPLAY", ":0"))
         try:
             self.proc = subprocess.Popen(
                 _args_ssh(host, usuario, porta, bool(senha), "-T"),

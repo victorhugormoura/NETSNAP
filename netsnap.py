@@ -991,10 +991,21 @@ def registrar_chave_ssh(conn, host, porta):
         if _chaves_conhecidas().lookup(nome):
             return
         try:
-            novo = not os.path.exists(ARQUIVO_CHAVES_SSH)
-            with open(ARQUIVO_CHAVES_SSH, "a", encoding="ascii") as f:
-                f.write(f"{nome} {chave.get_name()} {chave.get_base64()}\n")
-            if novo and os.name == "posix":
+            # O_NOFOLLOW impede que um link simbólico plantado na pasta grave a
+            # chave em outro lugar (o open em modo texto seguia o link). O
+            # arquivo é criado já com 0600 e o chmod vale também para o que já
+            # existia — antes só o arquivo novo era protegido.
+            flags = (os.O_WRONLY | os.O_APPEND | os.O_CREAT
+                     | getattr(os, "O_NOFOLLOW", 0))
+            fd = os.open(ARQUIVO_CHAVES_SSH, flags, 0o600)
+            dados = (f"{nome} {chave.get_name()} "
+                     f"{chave.get_base64()}\n").encode("ascii")
+            try:
+                while dados:
+                    dados = dados[os.write(fd, dados):]
+            finally:
+                os.close(fd)
+            if os.name == "posix":
                 os.chmod(ARQUIVO_CHAVES_SSH, 0o600)
             depurar(host, "chave ssh", f"registrada ({chave.get_name()})")
         except OSError as e:
@@ -1180,6 +1191,10 @@ DEF_Q_WANGUARD = (
     'return;; "("*) printf "%s\\n" "$D"; return;; esac; '
     r'C=$(printf "%s\n" "$D" | tail -n +2 | '
     'awk -v F="${3:-}" \'{ n=tolower($1); t=tolower($2) } '
+    # Nome de coluna fora de [A-Za-z0-9_] fica de fora: o identificador entra
+    # entre crases na consulta, e o MySQL não tem o modo somente leitura do
+    # SQLite. Um esquema hostil (ou um DESCRIBE forjado) não injeta SQL.
+    r"$1 !~ /^[A-Za-z0-9_]+$/ { next } "
     r"n ~ /pass|secret|_key$|^key$|authkey|privkey|apikey|md5|psk|_pw$|^pw$|token|community|credential|hash|salt|^license$|^prev_license$/ { next } "
     r'F != "" && n !~ F { next } '
     r't ~ /binary|blob/ { printf "INET6_NTOA(`%s`) AS `%s`,", $1, $1; next } '
@@ -2227,8 +2242,11 @@ _CHAVES = (
     r"irreversible-cipher|shared-secret|wpa2?-pre-shared-key|private[_-]?key|"
     r"presharedkey|requirepass|masterauth|olcrootpw|rootpw|preshared-key|shared-key|server-key|"
     r"message-digest-key|privacy-key|community-name|password-value|"
-    r"password-auth|checkcode-auth|auth_pass|tcp-md5-key|bindpw|"
-    r"dbpass|db_pass|api[_-]?key|access[_-]?key|auth[_-]?token|token"
+    r"password-auth|checkcode-auth|auth_pass|tcp-md5-key|bind[_-]?pw|"
+    r"dbpass|db_pass|api[_-]?key|access[_-]?key|auth[_-]?token|token|"
+    # Rails/.env: SECRET_KEY_BASE=. Sem a forma completa, o padrão de
+    # 'secret_key' parava no '_' e o valor seguia visível.
+    r"secret[_-]?key[_-]?base"
 )
 # Só na forma chave=valor / chave: valor. Como palavra solta, nomeiam outras
 # coisas: 'community' também é comunidade BGP ("policy-options community X
@@ -2286,12 +2304,16 @@ PADROES_SENSIVEIS = [
                + r")[\"']?\]?[\"']?[ \t]*(?::=|==|[:=])[ \t]*"
                r"(?!(?:yes|no)\)|chauthtok\))"
                r"(?:(?:basic|bearer|token)[ \t]+)?)" + _VALOR),
-    # SNMP: a comunidade é a própria credencial.
+    # SNMP: a comunidade é a própria credencial. O verbo do RouterOS
+    # (/snmp community add name=X) não é o valor: sem a guarda, o verbo era
+    # mascarado e a community ficava logo depois, intacta.
     re.compile(r"(snmp(?:-server|-agent)?[ \t]+community[ \t]+"
                r"(?:(?:read|write)[ \t]+)?(?:(?:cipher|simple)[ \t]+)?)"
                # Valor já mascarado não é mascarado de novo, nem o
                # qualificador que o antecede (idempotência).
                r"(?!(?:(?:read|write|cipher|simple)[ \t]+)*\*\*\*)"
+               r"(?!(?:add|set|print|remove|edit|export|disable|enable|"
+               r"get|find|reset|show|unset)\b)"
                r"(\"[^\"\n]*\"|\S+)"),
     re.compile(r"(?m)^([ \t]*r[ow]community6?[ \t]+)(?!\*\*\*)(\S+)"),
     # "com2sec -Cn contexto nome origem comunidade": sem saltar o contexto,
@@ -2343,6 +2365,13 @@ PADROES_ESPECIFICOS = [
         r"version[ \t]+(?:1|2c)|vrf[ \t]+\S+|encrypted|clear))*[ \t]+)"
         r"(?!(?:traps|informs|version|vrf|use-vrf|source-interface|"
         r"filter-vrf|udp-port|encrypted|clear)\b)(\S+)")),
+    # RouterOS: "/snmp community add name=public" — o verbo vem antes do
+    # valor, então a regra genérica de 'community' mascarava o verbo e deixava
+    # a comunidade intacta logo depois do marcador. A barra é opcional porque a
+    # linha também aparece citada num log sem o '/' do começo do comando.
+    (("snmp community",), re.compile(
+        r"(?m)(/?snmp[ \t]+community[ \t]+(?:add|set)\b[^\n]{0,200}?"
+        r"\bname[ \t]*=[ \t]*)(\"[^\"\n]*\"|\S+)")),
     # Huawei: no v1/v2c o securityname do target-host é a comunidade (no v3
     # é o usuário, que fica).
     (("target-host",), re.compile(
@@ -3988,8 +4017,10 @@ def escrever_indice(resultados, nome_modo, segundos_coleta):
     de um total de 1007 s."""
     def celula(valor, limite=160):
         # Mensagens de erro do Netmiko vêm em várias linhas e podem conter
-        # '|', o que quebraria a tabela Markdown.
-        return " ".join(str(valor).split()).replace("|", "/")[:limite]
+        # '|', o que quebraria a tabela Markdown. O motivo é sanitizado: a
+        # exceção do Telnet carrega os últimos caracteres da janela do
+        # equipamento e pode trazer a senha ecoada.
+        return " ".join(sanitizar(str(valor)).split()).replace("|", "/")[:limite]
 
     agora = datetime.now()
     ok = [r for r in resultados if r[1] is True]
@@ -4052,6 +4083,11 @@ PADRAO_HOSTNAME = re.compile(
 
 # Maior bloco aceito numa única entrada (um /16 IPv4).
 LIMITE_EXPANSAO = 65536
+# Teto do somatório de todas as entradas, aplicado durante a montagem: antes
+# de perguntar "continuar?", cada /16 já virava 65 534 strings, e um arquivo
+# com vários /16 esgotava a memória antes da confirmação. A variável de
+# ambiente permite elevar o teto sem editar o código.
+LIMITE_ALVOS = 4096
 
 
 def expandir_entrada(entrada: str, porta_padrao: int):
@@ -4127,15 +4163,31 @@ def expandir_entrada(entrada: str, porta_padrao: int):
     return [(ip, porta) for ip in alvos]
 
 
+def _limite_alvos():
+    """Teto global da execução (NETSNAP_MAX_ALVOS eleva sem editar o código)."""
+    try:
+        n = int(os.environ.get("NETSNAP_MAX_ALVOS", ""))
+    except (TypeError, ValueError):
+        n = 0
+    return n if n > 0 else LIMITE_ALVOS
+
+
 def montar_alvos(entradas, porta_padrao):
     alvos = []
-    for e in entradas:
-        alvos.extend(expandir_entrada(e, porta_padrao))
     vistos, unicos = set(), []
-    for a in alvos:
-        if a not in vistos:
-            vistos.add(a)
-            unicos.append(a)
+    limite = _limite_alvos()
+    for e in entradas:
+        for alvo in expandir_entrada(e, porta_padrao):
+            if alvo in vistos:
+                continue
+            vistos.add(alvo)
+            unicos.append(alvo)
+            # O corte acontece enquanto expande: a lista nunca cresce além do
+            # teto, então um arquivo com dezenas de /16 não consome memória.
+            if len(unicos) > limite:
+                print(f"[!] As entradas somam mais de {limite} alvos; nada foi "
+                      "iniciado. Reduza o escopo ou aumente NETSNAP_MAX_ALVOS.")
+                return []
     if len(unicos) > 256:
         resp = input(
             f"[!] Expansão resultou em {len(unicos)} alvos. Continuar? [s/N]: "
