@@ -75,6 +75,14 @@ def pasta_gravavel(nome_local, nome_home):
     for pasta in candidatos:
         try:
             os.makedirs(pasta, mode=0o700, exist_ok=True)
+            # makedirs não muda o modo de pasta que já existe: snapshots/ criado
+            # à mão ou por versão antiga ficava 755 e legível por outros
+            # usuários da máquina.
+            if os.name == "posix":
+                try:
+                    os.chmod(pasta, 0o700)
+                except OSError:
+                    pass
             teste = os.path.join(pasta, ".wtest")
             with open(teste, "w") as f:
                 f.write("ok")
@@ -678,11 +686,22 @@ class Agenda:
             pass
 
     def salvar(self):
-        tmp = self.arquivo + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(list(self.itens.values()), f, ensure_ascii=False,
-                      indent=2)
-        os.replace(tmp, self.arquivo)
+        # Temporário imprevisível e exclusivo na mesma pasta: ".tmp" fixo era
+        # previsível e podia ser trocado por um link simbólico antes do
+        # os.replace. O arquivo nasce 0600 (mkstemp).
+        pasta = os.path.dirname(self.arquivo) or "."
+        fd, tmp = tempfile.mkstemp(prefix=".agenda-", dir=pasta)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(list(self.itens.values()), f, ensure_ascii=False,
+                          indent=2)
+            os.replace(tmp, self.arquivo)
+        except BaseException:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            raise
 
     @staticmethod
     def proxima(item, base=None):

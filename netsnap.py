@@ -52,6 +52,9 @@ except ImportError:
 # falhas de conexão são reportadas pelo próprio netsnap de forma resumida.
 logging.getLogger("paramiko").setLevel(logging.CRITICAL)
 import paramiko  # noqa: E402  (dependência do Netmiko)
+# InvalidHostKey não herda de SSHException: sem importá-la, uma linha
+# malformada no arquivo de chaves derrubava a coleta com erro genérico.
+from paramiko.hostkeys import InvalidHostKey  # noqa: E402
 
 PASTA_SAIDA = "snapshots"
 PRINT_LOCK = threading.Lock()
@@ -860,6 +863,16 @@ PADRAO_LOGIN_RECUSADO = re.compile(
 PADRAO_FIM_PROMPT = re.compile(r"[#>$\]]\s*$")
 
 
+class RecusaLoginTelnet(NetmikoAuthenticationException):
+    """Recusa explícita do equipamento no Telnet (segundo pedido de
+    credencial ou mensagem de login inválido).
+
+    Diferente das demais falhas de autenticação do driver, esta não pode ser
+    tratada como "driver errado": insistir com outro perfil é outro login
+    completo e, numa OLT que bloqueia após três tentativas, uma única
+    execução travaria a conta."""
+
+
 class TelnetComLogin(TerminalServerTelnet):
     """Telnet genérico com autenticação.
 
@@ -892,11 +905,11 @@ class TelnetComLogin(TerminalServerTelnet):
 
             if (enviou_usuario or enviou_senha) and \
                     PADRAO_LOGIN_RECUSADO.search(trecho):
-                raise NetmikoAuthenticationException(
+                raise RecusaLoginTelnet(
                     f"login recusado: {self.host}")
             if PADRAO_PEDE_USUARIO.search(trecho):
                 if enviou_senha or enviou_usuario:
-                    raise NetmikoAuthenticationException(
+                    raise RecusaLoginTelnet(
                         f"credenciais recusadas: {self.host}")
                 self.write_channel(self.username + "\r")
                 enviou_usuario, janela = True, ""
@@ -904,7 +917,7 @@ class TelnetComLogin(TerminalServerTelnet):
                 continue
             if PADRAO_PEDE_SENHA.search(trecho):
                 if enviou_senha:
-                    raise NetmikoAuthenticationException(
+                    raise RecusaLoginTelnet(
                         f"credenciais recusadas: {self.host}")
                 self.write_channel(self.password + "\r")
                 enviou_senha, janela = True, ""
@@ -929,9 +942,13 @@ class TelnetComLogin(TerminalServerTelnet):
                 self.write_channel("\r")
                 cutucou = True
             time.sleep(0.3)
+        # A janela com o últimos bytes recebidos pode conter a senha ecoada
+        # pelo equipamento: vai só para o diagnóstico, não para a exceção (que
+        # aparece no log do console e no resumo de falhas).
+        depurar(self.host, "telnet login",
+                f"sem prompt em 45s: {' '.join(janela.split())[-80:]!r}")
         raise NetmikoTimeoutException(
-            f"pedido de login não reconhecido em {self.host}: "
-            f"{' '.join(janela.split())[-80:]!r}")
+            f"pedido de login não reconhecido em {self.host}")
 
     def session_preparation(self) -> None:
         try:
@@ -963,12 +980,20 @@ def _nome_chave(host, porta):
 
 
 def _chaves_conhecidas():
+    """Chaves registradas. O arquivo ausente é o primeiro acesso (TOFU); o
+    arquivo que existe e não pode ser lido aborta a conexão.
+
+    Antes, qualquer OSError devolvia um HostKeys() vazio e o host caía em
+    ssh_strict=False/AutoAddPolicy: com o arquivo sem permissão de leitura, a
+    próxima coleta aceitava qualquer chave de servidor e enviava a senha."""
     try:
-        if os.path.exists(ARQUIVO_CHAVES_SSH):
-            return paramiko.HostKeys(ARQUIVO_CHAVES_SSH)
-    except (OSError, paramiko.SSHException) as e:
+        return paramiko.HostKeys(ARQUIVO_CHAVES_SSH)
+    except FileNotFoundError:
+        return paramiko.HostKeys()
+    except (OSError, UnicodeDecodeError, InvalidHostKey,
+            paramiko.SSHException) as e:
         depurar("-", "chaves ssh", f"arquivo ilegível: {type(e).__name__}")
-    return paramiko.HostKeys()
+        raise ChaveSSHIlegivel(e) from e
 
 
 def opcoes_chave_ssh(host, porta):
@@ -988,20 +1013,42 @@ def registrar_chave_ssh(conn, host, porta):
         return
     nome = _nome_chave(host, porta)
     with _TRAVA_CHAVES:
-        if _chaves_conhecidas().lookup(nome):
+        try:
+            if _chaves_conhecidas().lookup(nome):
+                return
+        except ChaveSSHIlegivel as e:
+            # A conexão já foi autenticada; registrar é o passo seguinte. O
+            # arquivo ilegível não pode derrubar a coleta em curso, mas a
+            # próxima conexão para antes de enviar a senha.
+            depurar(host, "chave ssh", f"não registrada: {e}")
             return
         try:
-            novo = not os.path.exists(ARQUIVO_CHAVES_SSH)
-            with open(ARQUIVO_CHAVES_SSH, "a", encoding="ascii") as f:
-                f.write(f"{nome} {chave.get_name()} {chave.get_base64()}\n")
-            if novo and os.name == "posix":
+            # O_NOFOLLOW impede que um link simbólico plantado na pasta grave a
+            # chave em outro lugar (o open em modo texto seguia o link). O
+            # arquivo é criado já com 0600 e o chmod vale também para o que já
+            # existia — antes só o arquivo novo era protegido.
+            flags = (os.O_WRONLY | os.O_APPEND | os.O_CREAT
+                     | getattr(os, "O_NOFOLLOW", 0))
+            fd = os.open(ARQUIVO_CHAVES_SSH, flags, 0o600)
+            dados = (f"{nome} {chave.get_name()} "
+                     f"{chave.get_base64()}\n").encode("ascii")
+            try:
+                while dados:
+                    dados = dados[os.write(fd, dados):]
+            finally:
+                os.close(fd)
+            if os.name == "posix":
                 os.chmod(ARQUIVO_CHAVES_SSH, 0o600)
             depurar(host, "chave ssh", f"registrada ({chave.get_name()})")
         except OSError as e:
             depurar(host, "chave ssh", f"não registrada: {e}")
 
 
-class ChaveSSHDivergente(Exception):
+class ChaveSSHRecusada(Exception):
+    """A chave do servidor não pôde ser conferida: a senha não é enviada."""
+
+
+class ChaveSSHDivergente(ChaveSSHRecusada):
     """Chave do servidor diferente da registrada: a senha não foi enviada."""
 
     def __init__(self, host):
@@ -1011,6 +1058,18 @@ class ChaveSSHDivergente(Exception):
             "enviada. Se o equipamento foi trocado ou teve a chave refeita, "
             f"apague a linha de {host} em {ARQUIVO_CHAVES_SSH} e colete de "
             "novo")
+
+
+class ChaveSSHIlegivel(ChaveSSHRecusada):
+    """O arquivo de chaves existe mas não pôde ser lido: falha fechada."""
+
+    def __init__(self, erro):
+        super().__init__(
+            f"o arquivo de chaves SSH ({ARQUIVO_CHAVES_SSH}) existe mas não "
+            f"pôde ser lido ({type(erro).__name__}: {erro}). Sem ele não é "
+            "possível conferir a chave do equipamento, e a senha não é "
+            "enviada. Corrija a permissão ou o formato do arquivo — ou "
+            "apague-o para voltar ao primeiro acesso (TOFU).")
 
 
 def _chave_divergente(e):
@@ -1180,6 +1239,10 @@ DEF_Q_WANGUARD = (
     'return;; "("*) printf "%s\\n" "$D"; return;; esac; '
     r'C=$(printf "%s\n" "$D" | tail -n +2 | '
     'awk -v F="${3:-}" \'{ n=tolower($1); t=tolower($2) } '
+    # Nome de coluna fora de [A-Za-z0-9_] fica de fora: o identificador entra
+    # entre crases na consulta, e o MySQL não tem o modo somente leitura do
+    # SQLite. Um esquema hostil (ou um DESCRIBE forjado) não injeta SQL.
+    r"$1 !~ /^[A-Za-z0-9_]+$/ { next } "
     r"n ~ /pass|secret|_key$|^key$|authkey|privkey|apikey|md5|psk|_pw$|^pw$|token|community|credential|hash|salt|^license$|^prev_license$/ { next } "
     r'F != "" && n !~ F { next } '
     r't ~ /binary|blob/ { printf "INET6_NTOA(`%s`) AS `%s`,", $1, $1; next } '
@@ -2227,8 +2290,11 @@ _CHAVES = (
     r"irreversible-cipher|shared-secret|wpa2?-pre-shared-key|private[_-]?key|"
     r"presharedkey|requirepass|masterauth|olcrootpw|rootpw|preshared-key|shared-key|server-key|"
     r"message-digest-key|privacy-key|community-name|password-value|"
-    r"password-auth|checkcode-auth|auth_pass|tcp-md5-key|bindpw|"
-    r"dbpass|db_pass|api[_-]?key|access[_-]?key|auth[_-]?token|token"
+    r"password-auth|checkcode-auth|auth_pass|tcp-md5-key|bind[_-]?pw|"
+    r"dbpass|db_pass|api[_-]?key|access[_-]?key|auth[_-]?token|token|"
+    # Rails/.env: SECRET_KEY_BASE=. Sem a forma completa, o padrão de
+    # 'secret_key' parava no '_' e o valor seguia visível.
+    r"secret[_-]?key[_-]?base"
 )
 # Só na forma chave=valor / chave: valor. Como palavra solta, nomeiam outras
 # coisas: 'community' também é comunidade BGP ("policy-options community X
@@ -2286,12 +2352,16 @@ PADROES_SENSIVEIS = [
                + r")[\"']?\]?[\"']?[ \t]*(?::=|==|[:=])[ \t]*"
                r"(?!(?:yes|no)\)|chauthtok\))"
                r"(?:(?:basic|bearer|token)[ \t]+)?)" + _VALOR),
-    # SNMP: a comunidade é a própria credencial.
+    # SNMP: a comunidade é a própria credencial. O verbo do RouterOS
+    # (/snmp community add name=X) não é o valor: sem a guarda, o verbo era
+    # mascarado e a community ficava logo depois, intacta.
     re.compile(r"(snmp(?:-server|-agent)?[ \t]+community[ \t]+"
                r"(?:(?:read|write)[ \t]+)?(?:(?:cipher|simple)[ \t]+)?)"
                # Valor já mascarado não é mascarado de novo, nem o
                # qualificador que o antecede (idempotência).
                r"(?!(?:(?:read|write|cipher|simple)[ \t]+)*\*\*\*)"
+               r"(?!(?:add|set|print|remove|edit|export|disable|enable|"
+               r"get|find|reset|show|unset)\b)"
                r"(\"[^\"\n]*\"|\S+)"),
     re.compile(r"(?m)^([ \t]*r[ow]community6?[ \t]+)(?!\*\*\*)(\S+)"),
     # "com2sec -Cn contexto nome origem comunidade": sem saltar o contexto,
@@ -2343,6 +2413,13 @@ PADROES_ESPECIFICOS = [
         r"version[ \t]+(?:1|2c)|vrf[ \t]+\S+|encrypted|clear))*[ \t]+)"
         r"(?!(?:traps|informs|version|vrf|use-vrf|source-interface|"
         r"filter-vrf|udp-port|encrypted|clear)\b)(\S+)")),
+    # RouterOS: "/snmp community add name=public" — o verbo vem antes do
+    # valor, então a regra genérica de 'community' mascarava o verbo e deixava
+    # a comunidade intacta logo depois do marcador. A barra é opcional porque a
+    # linha também aparece citada num log sem o '/' do começo do comando.
+    (("snmp community",), re.compile(
+        r"(?m)(/?snmp[ \t]+community[ \t]+(?:add|set)\b[^\n]{0,200}?"
+        r"\bname[ \t]*=[ \t]*)(\"[^\"\n]*\"|\S+)")),
     # Huawei: no v1/v2c o securityname do target-host é a comunidade (no v3
     # é o usuário, que fica).
     (("target-host",), re.compile(
@@ -3038,8 +3115,14 @@ def confirmar_plataforma(ip, usuario, senha, porta, tipo,
                                    f"{'confirmado' if ok else 'nao confere'} "
                                    f"({resumir_saida(saida, 120)})")
         return ok
-    except ChaveSSHDivergente:
-        depurar(ip, "confirmacao", f"{tipo}: chave SSH diferente da registrada")
+    except ChaveSSHRecusada:
+        depurar(ip, "confirmacao", f"{tipo}: chave SSH não conferida")
+        raise
+    except RecusaLoginTelnet:
+        # Recusa explícita do equipamento: não é palpite errado de driver.
+        # Repetir com outro perfil seria outro login e poderia bloquear a
+        # conta (OLT bloqueia após poucas tentativas).
+        depurar(ip, "confirmacao", f"{tipo}: credenciais recusadas (telnet)")
         raise
     except NetmikoAuthenticationException as e:
         depurar(ip, "confirmacao", f"{tipo}: falhou ({type(e).__name__}: {e})")
@@ -3078,6 +3161,8 @@ def classificar_huawei(ip, usuario, senha, porta,
                             host=ip, username=usuario, password=senha,
                             port=porta, timeout=25, conn_timeout=12) as conn:
             versao = conn.send_command("display version", read_timeout=25)
+    except ChaveSSHRecusada:
+        raise
     except NetmikoAuthenticationException:
         raise
     except Exception as e:
@@ -3108,6 +3193,10 @@ def eh_linux(ip, usuario, senha, porta, protocolo="ssh") -> bool:
                             port=porta, timeout=20, conn_timeout=12) as conn:
             saida = conn.send_command("uname -s", read_timeout=15)
         return "Linux" in saida
+    except ChaveSSHRecusada:
+        raise
+    except RecusaLoginTelnet:
+        raise
     except NetmikoAuthenticationException:
         if protocolo == "ssh":
             raise
@@ -3240,8 +3329,8 @@ def detectar(ip, usuario, senha, porta, protocolo="ssh"):
         except NetmikoAuthenticationException:
             depurar(ip, "SSHDetect", "falha de autenticacao")
             raise
-        except ChaveSSHDivergente:
-            depurar(ip, "SSHDetect", "chave SSH diferente da registrada")
+        except ChaveSSHRecusada:
+            depurar(ip, "SSHDetect", "chave SSH não conferida")
             raise
         except Exception as e:
             ultimo_erro = e
@@ -3988,8 +4077,10 @@ def escrever_indice(resultados, nome_modo, segundos_coleta):
     de um total de 1007 s."""
     def celula(valor, limite=160):
         # Mensagens de erro do Netmiko vêm em várias linhas e podem conter
-        # '|', o que quebraria a tabela Markdown.
-        return " ".join(str(valor).split()).replace("|", "/")[:limite]
+        # '|', o que quebraria a tabela Markdown. O motivo é sanitizado: a
+        # exceção do Telnet carrega os últimos caracteres da janela do
+        # equipamento e pode trazer a senha ecoada.
+        return " ".join(sanitizar(str(valor)).split()).replace("|", "/")[:limite]
 
     agora = datetime.now()
     ok = [r for r in resultados if r[1] is True]
@@ -4052,6 +4143,11 @@ PADRAO_HOSTNAME = re.compile(
 
 # Maior bloco aceito numa única entrada (um /16 IPv4).
 LIMITE_EXPANSAO = 65536
+# Teto do somatório de todas as entradas, aplicado durante a montagem: antes
+# de perguntar "continuar?", cada /16 já virava 65 534 strings, e um arquivo
+# com vários /16 esgotava a memória antes da confirmação. A variável de
+# ambiente permite elevar o teto sem editar o código.
+LIMITE_ALVOS = 4096
 
 
 def expandir_entrada(entrada: str, porta_padrao: int):
@@ -4127,15 +4223,31 @@ def expandir_entrada(entrada: str, porta_padrao: int):
     return [(ip, porta) for ip in alvos]
 
 
+def _limite_alvos():
+    """Teto global da execução (NETSNAP_MAX_ALVOS eleva sem editar o código)."""
+    try:
+        n = int(os.environ.get("NETSNAP_MAX_ALVOS", ""))
+    except (TypeError, ValueError):
+        n = 0
+    return n if n > 0 else LIMITE_ALVOS
+
+
 def montar_alvos(entradas, porta_padrao):
     alvos = []
-    for e in entradas:
-        alvos.extend(expandir_entrada(e, porta_padrao))
     vistos, unicos = set(), []
-    for a in alvos:
-        if a not in vistos:
-            vistos.add(a)
-            unicos.append(a)
+    limite = _limite_alvos()
+    for e in entradas:
+        for alvo in expandir_entrada(e, porta_padrao):
+            if alvo in vistos:
+                continue
+            vistos.add(alvo)
+            unicos.append(alvo)
+            # O corte acontece enquanto expande: a lista nunca cresce além do
+            # teto, então um arquivo com dezenas de /16 não consome memória.
+            if len(unicos) > limite:
+                print(f"[!] As entradas somam mais de {limite} alvos; nada foi "
+                      "iniciado. Reduza o escopo ou aumente NETSNAP_MAX_ALVOS.")
+                return []
     if len(unicos) > 256:
         resp = input(
             f"[!] Expansão resultou em {len(unicos)} alvos. Continuar? [s/N]: "
