@@ -63,6 +63,8 @@ jobs:
         run: |
           python -I servidor/testes/test_cofre_banco.py
           python -I servidor/testes/test_agenda_retencao.py
+      - name: Servidor (troca de versão no instalador)
+        run: python -I servidor/testes/test_instalador.py
       - name: Servidor (API completa com roteador simulado)
         run: |
           # O simulador usa 127.0.1.18:22; o sshd do runner, se houver, ocuparia a porta.
