@@ -53,7 +53,12 @@ else
 fi
 echo "[OK] site do $WEB removido (o pacote do $WEB continua instalado)"
 
-rm -rf /opt/netsnap /usr/local/sbin/netsnapctl /var/lib/netsnap-acme
+# As versões anteriores guardadas pelo instalador ficam: apagá-las é decisão de quem opera.
+if [ -d /opt/netsnap ]; then
+  find /opt/netsnap -mindepth 1 -maxdepth 1 ! -name 'app.anterior*' ! -name 'app.falhou-*' -exec rm -rf {} +
+  rmdir /opt/netsnap 2>/dev/null || echo "Versões anteriores do programa mantidas em /opt/netsnap."
+fi
+rm -rf /usr/local/sbin/netsnapctl /var/lib/netsnap-acme
 echo "[OK] programa removido"
 
 if sim "Apagar também os dados (snapshots, pacotes de análise, banco com usuários e cofre)?" n; then

@@ -85,7 +85,7 @@ Em seguida ele instala os pacotes e cria o usuário de serviço, a chave-mestra,
 
 Se algo falhar no meio, corrija e rode o instalador de novo: ele detecta a instalação, retoma e não apaga dados.
 
-**Atualizar:** extraia a versão nova e rode `sudo ./instalar.sh` → *Atualizar o programa*. Dados, usuários, cofre, configuração e chave são mantidos. Se o serviço não subir com a versão nova, o instalador volta para a anterior.
+**Atualizar:** extraia a versão nova e rode `sudo ./instalar.sh` → *Atualizar o programa*. Dados, usuários, cofre, configuração e chave são mantidos. Se o serviço não subir com a versão nova, o instalador volta para a anterior. A versão que sai fica guardada em `/opt/netsnap/app.anterior-<data>-<hora>` (a que não subiu, em `app.falhou-...`), perto de 2 MB cada. O instalador nunca apaga nenhuma: no fim ele diz quantas são e avisa se passarem de 200 MB ou se o disco passar de 80%.
 
 **Mudar nomes, porta, servidor web ou certificado:** `sudo ./instalar.sh` → *Refazer a configuração*.
 
@@ -332,6 +332,7 @@ python3 testes/test_cofre_banco.py
 python3 testes/test_agenda_retencao.py
 sudo python3 testes/test_servidor.py            # com o roteador simulado em 127.0.1.18
 python3 testes/test_servidor.py app 10.0.0.1    # ou contra um equipamento de teste com SSH
+python3 servidor/testes/test_instalador.py      # só no repositório: troca de versão no instalador, sem root
 ```
 O terceiro sobe um servidor temporário e coleta com usuário `netsnap` e senha `Lab#2026!`. Sem equipamento no IP informado, ele sobe o roteador Junos simulado de `testes/equipamento_simulado.py` (saídas sintéticas; porta 22, por isso o `sudo`). Sem root e sem equipamento, os testes de coleta são pulados e o motivo aparece no resultado.
 

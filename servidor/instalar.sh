@@ -72,6 +72,21 @@ escolher() {  # escolher "título" padrão "op1" "op2" ... -> ESCOLHA (número)
   done
 }
 
+# Versões guardadas em $PREFIXO: diz quantas são e quanto ocupam, e avisa quando
+# passam de 200 MB ou quando o disco passa de 80%. Nunca apaga.
+avisar_versoes() {
+  local n mb uso
+  versoes() { find "$PREFIXO" -mindepth 1 -maxdepth 1 -type d \( -name 'app.anterior*' -o -name 'app.falhou-*' \) -print0; }
+  n=$(versoes | tr -dc '\0' | wc -c)
+  [ "$n" -gt 0 ] || return 0
+  mb=$(versoes | du -cm --files0-from=- | tail -1 | cut -f1)
+  uso=$(df -P "$PREFIXO" | awk 'NR==2 {print $5+0}')
+  echo "  Versões guardadas: $n em $PREFIXO (app.anterior-*, app.falhou-*), $mb MB"
+  if [ "$uso" -gt 80 ] || [ "$mb" -ge 200 ]; then
+    aviso "disco em $uso%; versões guardadas do netsnap: $mb MB em $PREFIXO. Nenhuma foi apagada"
+  fi
+}
+
 trap 'falha "instalação interrompida na linha $LINENO. Corrija o problema e rode o instalador de novo: ele retoma sem perder dados."' ERR
 
 valido_cidr() {
@@ -332,9 +347,12 @@ find "$PREFIXO/app.novo" -name '__pycache__' -prune -exec rm -rf {} +
 chown -R root:root "$PREFIXO/app.novo"
 find "$PREFIXO/app.novo" -type d -exec chmod 755 {} +
 find "$PREFIXO/app.novo" -type f -exec chmod 644 {} +
+# A versão que sai fica guardada com data e hora: o instalador não apaga nenhuma.
+CARIMBO=$(date +%Y%m%d-%H%M%S)
+ANTERIOR=""
 if [ -d "$PREFIXO/app" ]; then
-  rm -rf "$PREFIXO/app.anterior"
-  mv "$PREFIXO/app" "$PREFIXO/app.anterior"
+  ANTERIOR="$PREFIXO/app.anterior-$CARIMBO"
+  mv -T "$PREFIXO/app" "$ANTERIOR"
 fi
 mv "$PREFIXO/app.novo" "$PREFIXO/app"
 for f in LEIA-ME.md VERSAO requirements.lock desinstalar.sh; do
@@ -486,11 +504,12 @@ done
 if [ "${SERVICO_OK:-0}" != 1 ]; then
   echo
   journalctl -u netsnap-servidor -n 30 --no-pager || true
-  if [ "$MODO" = atualizar ] && [ -d "$PREFIXO/app.anterior" ]; then
+  if [ "$MODO" = atualizar ] && [ -n "$ANTERIOR" ]; then
     aviso "o serviço não subiu com a versão nova; voltando à anterior"
-    rm -rf "$PREFIXO/app"
-    mv "$PREFIXO/app.anterior" "$PREFIXO/app"
+    mv -T "$PREFIXO/app" "$PREFIXO/app.falhou-$CARIMBO"
+    mv -T "$ANTERIOR" "$PREFIXO/app"
     systemctl restart netsnap-servidor
+    aviso "a versão que não subiu ficou em $PREFIXO/app.falhou-$CARIMBO"
   fi
   falha "o serviço netsnap-servidor não respondeu (veja o log acima: journalctl -u netsnap-servidor)"
 fi
@@ -568,7 +587,6 @@ if [ "$ADMIN_CRIADO" = 1 ]; then
   fi
 fi
 
-rm -rf "$PREFIXO/app.anterior"
 trap - ERR
 titulo "Pronto"
 echo "  Painel:        https://$NOME_PRINCIPAL$( [ "$PORTA_PUB" != 443 ] && echo ":$PORTA_PUB")/"
@@ -581,3 +599,4 @@ echo "  Administração: sudo netsnapctl          (menu)"
 echo "                 sudo netsnapctl status"
 echo "  Logs:          journalctl -u netsnap-servidor -f"
 echo "  Manual:        $PREFIXO/LEIA-ME.md"
+avisar_versoes || true
