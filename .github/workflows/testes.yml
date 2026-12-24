@@ -46,6 +46,8 @@ jobs:
           python -I testes/test_sanitizar_pentest.py --n=40
           python -I testes/test_wan_guard_awk.py
           python -I testes/test_endurecimento.py
+      - name: Chave SSH do servidor e recusa de login no Telnet
+        run: python -I testes/test_chave_ssh.py
       - name: netcve e análise por IA (APIs simuladas)
         run: |
           python -I testes/test_netcve.py
