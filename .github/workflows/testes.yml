@@ -34,6 +34,9 @@ jobs:
           python-version: ${{ matrix.python }}
       - name: Dependências (com conferência de hash)
         run: python -m pip install --require-hashes -r servidor/requirements.lock
+      - name: O lock atende ao requirements.in
+        # Uma PR que sobe a versão só no .in passaria testando a versão antiga.
+        run: python -m pip install --no-index --no-deps --dry-run -r servidor/requirements.in
       - name: Núcleo compila
         run: python -m py_compile netsnap*.py netdiag.py netcve.py netcontrol.py netalerta.py servidor/*.py
       - name: Sanitização e topologia
