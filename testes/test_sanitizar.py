@@ -456,7 +456,15 @@ SEGREDOS = [('J01',
  ('R37', 'server 192.0.2.10 key 7 LxNtpKeyR37', ['LxNtpKeyR37']),
  ('R38', '/system ntp key\nadd key=LxNtpKeyR38 key-id=1', ['LxNtpKeyR38']),
  ('R39', '/system ntp key add key="LxNtpKeyR39" key-id=2', ['LxNtpKeyR39']),
- ('R40', ' vrrp 1 authentication text LxVrrpR40', ['LxVrrpR40'])]
+ ('R40', ' vrrp 1 authentication text LxVrrpR40', ['LxVrrpR40']),
+ # 2.31#1: o verbo do RouterOS não é o valor, e a community logo depois ficava
+ # intacta quando o verbo era mascarado.
+ ('R41', '/snmp community add name=ACMErouterOS41', ['ACMErouterOS41']),
+ ('R42', '/snmp community set numbers=0 name=ACMErouterOS42', ['ACMErouterOS42']),
+ # 2.31#2: formas com hífen/_ e o sufixo _BASE que escapavam dos padrões.
+ ('R43', 'SECRET_KEY_BASE=AbCx91zQ43', ['AbCx91zQ43']),
+ ('R44', 'ldap_bind_pw: S3nh4Ldap44', ['S3nh4Ldap44']),
+ ('R45', 'bind_password = outroValor45', ['outroValor45'])]
 
 # (id, texto, trechos que PRECISAM sobreviver)
 PRESERVAR = [('P01',
@@ -776,6 +784,9 @@ BENIGNAS = ['set version 23.4R2-S2',
  '/ip service',
  'set telnet disabled=yes',
  'set api-ssl certificate=api-cert',
+ '/snmp community print',
+ '/snmp community remove 0',
+ '/snmp community disable 1',
  ' 3 E   chain=input action=accept protocol=tcp dst-port=22',
  ' 16:20:01 system,info,account user admin logged in from 10.0.0.2 via winbox',
  ' 16:20:05 system,error,critical login failure for user root from 1.2.3.4 via ssh',
