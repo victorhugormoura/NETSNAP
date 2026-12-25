@@ -14,3 +14,7 @@ Agente automático de desenvolvimento **só lê** este repositório, salvo autor
 - **Mudança proposta** vai como patch ou bundle, fora deste repositório, com o motivo e o resultado dos testes. A auditoria e a aplicação aqui são feitas pela Infinity Technology.
 
 Decisão de Victor Hugo R. Moura, 10/12/2026.
+
+## Crédito
+
+Commits, PRs e issues são assinados só por Victor Hugo R. Moura (Infinity Technology), sem coautoria nem outra assinatura ou link.
